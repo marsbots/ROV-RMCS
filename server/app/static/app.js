@@ -36,6 +36,7 @@ const state = {
   lastRtt: null,
   whep: null,
   whepUrl: null,
+  mjpegUrl: null,
   whepRetry: null,
   loginError: "",
 };
@@ -791,10 +792,52 @@ function updateVideo() {
   if (!url) {
     $("video-empty").hidden = false;
     $("video-empty").querySelector("div:nth-child(2)").textContent = "No video stream";
+    stopWhep();
+    stopMjpeg();
     return;
   }
-  if (url === state.whepUrl && state.whep) return;
-  startWhep(url);
+  if (isMjpegUrl(url)) {
+    if (url === state.mjpegUrl) return;
+    startMjpeg(url);
+  } else {
+    if (url === state.whepUrl && state.whep) return;
+    startWhep(url);
+  }
+}
+
+function isMjpegUrl(url) {
+  return /\.mjpg|\.mjpeg|mjpeg/i.test(url);
+}
+
+function startMjpeg(url) {
+  stopWhep();
+  stopMjpeg();
+  state.mjpegUrl = url;
+  const absolute = resolveMediaUrl(url);
+  const video = $("video");
+  video.style.display = "none";
+  const container = video.parentElement;
+  const oldImg = container.querySelector(".mjpeg-stream");
+  if (oldImg) oldImg.remove();
+  const img = document.createElement("img");
+  img.src = absolute;
+  img.className = "mjpeg-stream";
+  img.style.width = "100%";
+  img.style.height = "100%";
+  img.style.objectFit = "contain";
+  container.appendChild(img);
+  video.classList.add("live");
+  $("video-empty").hidden = true;
+}
+
+function stopMjpeg() {
+  state.mjpegUrl = null;
+  const video = $("video");
+  video.style.display = "";
+  const container = video.parentElement;
+  const img = container.querySelector(".mjpeg-stream");
+  if (img) img.remove();
+  video.classList.remove("live");
 }
 
 async function startWhep(url) {
