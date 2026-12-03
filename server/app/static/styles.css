@@ -502,6 +502,12 @@ select:focus {
   flex: 1;
 }
 
+.grip-row button.active {
+  border-color: #2ec3b7;
+  color: #2ec3b7;
+  box-shadow: inset 0 0 0 1px rgba(46, 195, 183, 0.35);
+}
+
 .mode-select {
   display: grid;
   gap: 0.35rem;

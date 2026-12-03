@@ -202,6 +202,59 @@ class Hub:
             mode=mode.upper(),
         )
 
+    async def gripper(self, session: Session, pilot: PilotConn, *, action: str) -> None:
+        self._require_control(session, pilot)
+        action_l = action.strip().lower()
+        if action_l not in ("open", "close"):
+            raise CommandRejected("bad_gripper", "action must be 'open' or 'close'")
+        conn = self.registry.get_connection(session.vehicle_id)
+        if conn is None:
+            raise CommandRejected("vehicle_offline", "vehicle is offline")
+        try:
+            frame = self.codec.gripper(
+                conn.sysid,
+                action=action_l,
+                target_component=conn.compid,
+            )
+        except MavlinkError as exc:
+            raise CommandRejected("bad_gripper", str(exc)) from exc
+        if not await self.send_to_vehicle(session.vehicle_id, frame):
+            raise CommandRejected("vehicle_offline", "vehicle link is not available")
+        self.sessions.mark_command(session)
+        await self.audit.log(
+            "gripper",
+            session_id=session.id,
+            vehicle_id=session.vehicle_id,
+            user=pilot.user,
+            action=action_l,
+        )
+
+    async def lights(self, session: Session, pilot: PilotConn, *, channel: int, value: int) -> None:
+        self._require_control(session, pilot)
+        channel = int(channel)
+        value = int(value)
+        if channel not in (7, 8):
+            raise CommandRejected("bad_lights", "channel must be 7 or 8")
+        if not (0 <= value <= 65535):
+            raise CommandRejected("bad_lights", "value out of range")
+        conn = self.registry.get_connection(session.vehicle_id)
+        if conn is None:
+            raise CommandRejected("vehicle_offline", "vehicle is offline")
+        frame = self.codec.rc_channels_override(
+            conn.sysid, channel, value, target_component=conn.compid
+        )
+        if not await self.send_to_vehicle(session.vehicle_id, frame):
+            raise CommandRejected("vehicle_offline", "vehicle link is not available")
+        self.sessions.mark_command(session)
+        await self.audit.log(
+            "lights",
+            session_id=session.id,
+            vehicle_id=session.vehicle_id,
+            user=pilot.user,
+            channel=channel,
+            value=value,
+        )
+
     # -- lease ------------------------------------------------------------
 
     async def acquire_lease(self, session: Session, pilot: PilotConn) -> None:

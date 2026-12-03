@@ -96,6 +96,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_headers=["*"],
     )
 
+    @app.middleware("http")
+    async def no_cache_static(request, call_next):
+        # The pilot UI has no build step, so always let the browser revalidate
+        # index.html / JS / CSS.  Otherwise a stale cached app.js can keep
+        # sending old commands after a server-side update.
+        response = await call_next(request)
+        path = request.url.path
+        if path == "/" or path.startswith("/static/"):
+            response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+            response.headers["Expires"] = "0"
+        return response
+
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
@@ -558,6 +571,20 @@ async def _handle_pilot_json(app: FastAPI, session: Session, pilot: PilotConn, p
             await hub.broadcast_state(session, "mode")
             return
 
+        if kind == "gripper":
+            await hub.gripper(session, pilot, action=str(payload.get("action") or ""))
+            await hub.broadcast_state(session, "gripper")
+            return
+
+        if kind == "lights":
+            await hub.lights(
+                session,
+                pilot,
+                channel=int(payload.get("channel", 0)),
+                value=int(payload.get("value", 0)),
+            )
+            return
+
         if kind == "estop":
             await hub.estop(session, pilot)
             return
@@ -650,15 +677,20 @@ async def _expiry_loop(app: FastAPI) -> None:
 
 
 def _video_info(app: FastAPI, vehicle_id: str) -> dict[str, Any]:
-    conn = app.state.registry.get_connection(vehicle_id)
-    if conn and conn.video:
-        return conn.video
     cfg: Settings = app.state.settings
     info: dict[str, Any] = {}
+    # Prefer the configured public MediaMTX endpoint when set, so the stream
+    # is served from a publicly reachable host instead of the vehicle's
+    # (often private) on-board camera URL.
     if cfg.public_whep_base:
         info["whep_url"] = f"{cfg.public_whep_base.rstrip('/')}/{vehicle_id}/whep"
     if cfg.public_rtsp_base:
         info["rtsp_url"] = f"{cfg.public_rtsp_base.rstrip('/')}/{vehicle_id}"
+    if info:
+        return info
+    conn = app.state.registry.get_connection(vehicle_id)
+    if conn and conn.video:
+        return conn.video
     return info
 
 

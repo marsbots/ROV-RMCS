@@ -50,6 +50,7 @@ ARDUSUB_MODES = {
 ALLOWED_COMMANDS = {
     mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
     mavutil.mavlink.MAV_CMD_DO_SET_MODE,
+    mavutil.mavlink.MAV_CMD_DO_GRIPPER,
 }
 
 ARMED_FLAG = mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED
@@ -79,6 +80,9 @@ class MavlinkBridge:
         self._accepted_frames = 0
         self._vehicle_sysid = config.vehicle_sysid
         self._vehicle_compid = config.vehicle_compid
+        # Lock onto the first real autopilot heartbeat so a companion
+        # computer / secondary MAVLink node cannot flip the vehicle identity.
+        self._vehicle_sysid_locked = False
 
         self._telemetry: dict[str, Any] = {
             "armed": False,
@@ -269,9 +273,26 @@ class MavlinkBridge:
                     self._dropped_frames += 1
                     log.warning("dropping arm command while E-stop is latched")
                     continue
+                if (
+                    int(msg.command) == mavutil.mavlink.MAV_CMD_DO_GRIPPER
+                    and self._estop.is_set()
+                ):
+                    self._dropped_frames += 1
+                    log.warning("dropping gripper command while E-stop is latched")
+                    continue
                 msg.target_system = self._vehicle_sysid
                 msg.target_component = self._vehicle_compid
                 self._write(msg)
+                self._accepted_frames += 1
+                continue
+
+            if kind == "RC_CHANNELS_OVERRIDE":
+                # Used for lights (RC7 / RC8) which are mapped to RC channel
+                # options 214 / 213 on the autopilot.
+                msg.target_system = self._vehicle_sysid
+                msg.target_component = self._vehicle_compid
+                self._write(msg)
+                self._last_manual = time.monotonic()
                 self._accepted_frames += 1
                 continue
 
@@ -300,8 +321,20 @@ class MavlinkBridge:
                 # GCS, and MAV_TYPE_GCS is 6).
                 if int(msg.type) == mavutil.mavlink.MAV_TYPE_GCS:
                     return
+                # Ignore companion computers / non-autopilot nodes.  BlueOS and
+                # other companion services emit HEARTBEATs with
+                # MAV_AUTOPILOT_INVALID; treating them as the vehicle causes the
+                # SYSID and mode/armed state to flap.
+                if int(msg.autopilot) == mavutil.mavlink.MAV_AUTOPILOT_INVALID:
+                    return
+                src_sysid = int(msg.get_srcSystem())
+                # Lock onto the first autopilot SYSID and ignore other systems
+                # (e.g. autopilot 201 vs companion 255).
+                if self._vehicle_sysid_locked and src_sysid != self._vehicle_sysid:
+                    return
                 self._last_vehicle_heartbeat = now
-                self._vehicle_sysid = int(msg.get_srcSystem())
+                self._vehicle_sysid = src_sysid
+                self._vehicle_sysid_locked = True
                 self._vehicle_compid = int(msg.get_srcComponent())
                 self._telemetry["armed"] = bool(int(msg.base_mode) & ARMED_FLAG)
                 self._telemetry["mode_num"] = int(msg.custom_mode)

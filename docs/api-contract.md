@@ -400,6 +400,9 @@ Common codes: `bad_json`, `unknown_type`, `no_lease`, `estop_active`,
 - `{"type":"mode","mode":"STABILIZE"}`: set flight mode. Allowed modes:
   STABILIZE, ACRO, ALT_HOLD, AUTO, GUIDED, CIRCLE, SURFACE, POSHOLD, MANUAL,
   SURFTRAK.
+- `{"type":"gripper","action":"open|close"}`: open (release) or close (grab)
+  the ArduPilot servo gripper through `MAV_CMD_DO_GRIPPER`. Lease holder only;
+  blocked while E-stop is latched. Requires `GRIP_ENABLE=1` on the autopilot.
 - `{"type":"estop"}`: latch E-stop (any pilot in the session).
 - `{"type":"estop_reset"}`: clear E-stop (lease holder only).
 

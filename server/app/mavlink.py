@@ -18,6 +18,7 @@ from pymavlink.dialects.v20 import common as mavlink2
 
 MAV_CMD_COMPONENT_ARM_DISARM = 400
 MAV_CMD_DO_SET_MODE = 176
+MAV_CMD_DO_GRIPPER = 211
 MAV_MODE_FLAG_CUSTOM_MODE_ENABLED = 1
 
 # ArduSub custom mode numbers.  Keep this list in sync with the vehicle's
@@ -116,6 +117,65 @@ class MavlinkCodec:
             param5=0.0,
             param6=0.0,
             param7=0.0,
+        )
+        return self._pack(msg)
+
+    def gripper(
+        self,
+        target_system: int,
+        *,
+        action: str,
+        gripper_number: int = 1,
+        target_component: int = 1,
+    ) -> bytes:
+        """Open/close the ArduPilot common servo gripper.
+
+        ``action`` is ``"open"`` (release, param2=0) or ``"close"`` (grab,
+        param2=1).  This uses MAV_CMD_DO_GRIPPER and therefore does not depend
+        on joystick button mappings.
+        """
+        action_l = action.strip().lower()
+        if action_l not in ("open", "close"):
+            raise MavlinkError(f"unsupported gripper action: {action}")
+        msg = mavlink2.MAVLink_command_long_message(
+            target_system=target_system,
+            target_component=target_component,
+            command=MAV_CMD_DO_GRIPPER,
+            confirmation=0,
+            param1=float(gripper_number),
+            param2=0.0 if action_l == "open" else 1.0,
+            param3=0.0,
+            param4=0.0,
+            param5=0.0,
+            param6=0.0,
+            param7=0.0,
+        )
+        return self._pack(msg)
+
+    def rc_channels_override(
+        self,
+        target_system: int,
+        channel: int,
+        value: int,
+        *,
+        target_component: int = 1,
+    ) -> bytes:
+        """Override a single RC input channel (1..18).
+
+        ``value`` is the PWM value to set (0..65535; 65535 means "no override").
+        Used for lights (RC7 / RC8) which are mapped to RC channel options
+        214 / 213 on the autopilot.
+        """
+        if not (1 <= channel <= 18):
+            raise MavlinkError(f"invalid RC channel: {channel}")
+        if not (0 <= value <= 65535):
+            raise MavlinkError(f"invalid RC override value: {value}")
+        kwargs = {f"chan{i}_raw": 65535 for i in range(1, 19)}
+        kwargs[f"chan{channel}_raw"] = value
+        msg = mavlink2.MAVLink_rc_channels_override_message(
+            target_system=target_system,
+            target_component=target_component,
+            **kwargs,
         )
         return self._pack(msg)
 

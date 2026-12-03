@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>ROVOps — Remote Pilot</title>
-    <link rel="stylesheet" href="/static/styles.css" />
+    <link rel="stylesheet" href="/static/styles.css?v=3" />
   </head>
   <body>
     <section id="login-view" class="login-view">
@@ -128,6 +128,20 @@
             </select>
           </label>
 
+          <div class="arm-row grip-row">
+            <button id="grip-open" class="ghost" type="button" disabled>Gripper open</button>
+            <button id="grip-close" class="ghost" type="button" disabled>Gripper close</button>
+          </div>
+          <div class="pad-caption muted">Click to open/close (MAV_CMD_DO_GRIPPER)</div>
+
+          <div class="arm-row lights-row">
+            <button id="light1-up" class="ghost" type="button" disabled>L1 brighter</button>
+            <button id="light1-down" class="ghost" type="button" disabled>L1 dimmer</button>
+            <button id="light2-up" class="ghost" type="button" disabled>L2 brighter</button>
+            <button id="light2-down" class="ghost" type="button" disabled>L2 dimmer</button>
+          </div>
+          <div class="pad-caption muted">Sends one MANUAL_CONTROL button pulse (BTN11/14/10/15)</div>
+
           <div class="divider"></div>
 
           <div class="pad-wrap">
@@ -155,6 +169,6 @@
     </div>
 
     <div id="toasts" class="toasts" aria-live="polite"></div>
-    <script src="/static/app.js"></script>
+    <script src="/static/app.js?v=3"></script>
   </body>
 </html>

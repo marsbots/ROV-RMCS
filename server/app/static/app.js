@@ -512,6 +512,12 @@ function renderControls() {
   $("arm").disabled = !canControl;
   $("disarm").disabled = !(connected && state.leased);
   $("mode").disabled = !canControl;
+  $("grip-open").disabled = !canControl;
+  $("grip-close").disabled = !canControl;
+  $("light1-up").disabled = !canControl;
+  $("light1-down").disabled = !canControl;
+  $("light2-up").disabled = !canControl;
+  $("light2-down").disabled = !canControl;
   $("pad").classList.toggle("locked", !canControl);
 
   const leasePill = $("lease-pill");
@@ -576,6 +582,21 @@ function changeMode(event) {
   send({ type: "mode", mode });
 }
 
+// Lights are controlled via ArduSub joystick button functions (lights1/2
+// brighter/dimmer), sent as a single MANUAL_CONTROL pulse.  The autopilot
+// processes the button on the rising edge, so one frame with the bit set
+// (followed by a neutral frame) cycles one brightness step.
+function sendLightPulse(bit) {
+  if (!state.leased || state.estop) return;
+  const buttons = bit & 0xffff;
+  const buttons2 = (bit >>> 16) & 0xffff;
+  send({ type: "manual", x: 0, y: 0, z: 500, r: 0, buttons, buttons2 });
+}
+function gripper(action) {
+  if (!state.leased || state.estop) return;
+  send({ type: "gripper", action });
+}
+
 /* ------------------------------------------------------------------ */
 /* manual control                                                       */
 /* ------------------------------------------------------------------ */
@@ -613,7 +634,8 @@ function inputVector() {
 
 function hasInput() {
   const { x, y, yaw } = inputVector();
-  return state.padActive || Math.abs(x) > 0.001 || Math.abs(y) > 0.001 || yaw !== 0 ||
+  return state.padActive ||
+    Math.abs(x) > 0.001 || Math.abs(y) > 0.001 || yaw !== 0 ||
     state.keys.has("KeyR") || state.keys.has("KeyF");
 }
 
@@ -731,7 +753,10 @@ function setupKeyboard() {
     (target.tagName === "INPUT" || target.tagName === "SELECT" || target.tagName === "TEXTAREA" || target.isContentEditable);
 
   window.addEventListener("keydown", (event) => {
-    if (isTyping(event.target)) return;
+    // R/F adjust the vertical throttle even when focus is on the slider,
+    // so the up/down keys keep working after the user touches the slider.
+    const isVerticalKey = event.code === "KeyR" || event.code === "KeyF";
+    if (isTyping(event.target) && !isVerticalKey) return;
     if (event.code === "Escape") {
       stopPad(true);
       return;
@@ -959,6 +984,12 @@ $("estop-reset").addEventListener("click", resetEstop);
 $("arm").addEventListener("click", armVehicle);
 $("disarm").addEventListener("click", disarmVehicle);
 $("mode").addEventListener("change", changeMode);
+$("grip-open").addEventListener("click", () => gripper("open"));
+$("grip-close").addEventListener("click", () => gripper("close"));
+$("light1-up").addEventListener("click", () => sendLightPulse(1 << 11));
+$("light1-down").addEventListener("click", () => sendLightPulse(1 << 14));
+$("light2-up").addEventListener("click", () => sendLightPulse(1 << 10));
+$("light2-down").addEventListener("click", () => sendLightPulse(1 << 15));
 $("vertical").addEventListener("input", (event) => {
   state.z = Number(event.target.value);
   $("z-value").textContent = String(state.z);
@@ -969,6 +1000,10 @@ document.addEventListener("visibilitychange", () => {
     state.keys.clear();
     stopPad(true);
   }
+});
+window.addEventListener("blur", () => {
+  state.keys.clear();
+  stopPad(true);
 });
 window.addEventListener("beforeunload", () => {
   stopPad(false);
