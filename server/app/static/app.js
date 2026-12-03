@@ -116,6 +116,8 @@ async function bootstrap() {
   $("login-view").hidden = true;
   $("app-view").hidden = false;
   await loadVehicles();
+  clearInterval(state.vehiclePoll);
+  state.vehiclePoll = setInterval(() => loadVehicles({ silent: true }), 5000);
   startManualLoop();
 }
 
@@ -145,6 +147,8 @@ function logout() {
   closeSocket();
   stopPad(true);
   stopWhep();
+  clearInterval(state.vehiclePoll);
+  state.vehiclePoll = null;
   state.token = null;
   state.user = null;
   state.sessionId = null;
@@ -158,20 +162,28 @@ function logout() {
 /* vehicles / session                                                   */
 /* ------------------------------------------------------------------ */
 
-async function loadVehicles() {
-  const data = await api("/api/vehicles");
-  state.vehicles = data.vehicles || [];
-  renderVehicles();
+async function loadVehicles({ silent = false } = {}) {
+  try {
+    const data = await api("/api/vehicles");
+    state.vehicles = data.vehicles || [];
+    renderVehicles();
+  } catch (err) {
+    if (!silent) throw err;
+  }
 }
 
 function renderVehicles() {
   const list = $("vehicle-list");
   list.innerHTML = "";
-  if (!state.vehicles.length) {
-    list.innerHTML = '<p class="muted">No vehicles provisioned.</p>';
+  const vehicles = state.vehicles.filter((v) => {
+    const online = v.id === state.vehicleId ? state.vehicleOnline : v.online;
+    return Boolean(online);
+  });
+  if (!vehicles.length) {
+    list.innerHTML = '<p class="muted">No vehicles online.</p>';
     return;
   }
-  for (const vehicle of state.vehicles) {
+  for (const vehicle of vehicles) {
     const button = document.createElement("button");
     button.type = "button";
     button.className = "vehicle" + (vehicle.id === state.vehicleId ? " active" : "");
@@ -198,7 +210,8 @@ async function joinSession(vehicleId) {
   state.sessionState = null;
   state.telemetry = {};
   state.video = {};
-  state.vehicleOnline = false;
+  const known = state.vehicles.find((v) => v.id === vehicleId);
+  state.vehicleOnline = Boolean(known?.online);
   renderVehicles();
   updateSessionInfo("Opening session…");
   try {
@@ -235,7 +248,7 @@ function connectSocket(info) {
   closeSocket();
   state.closedByUs = false;
   const url = wsUrlFor(info);
-  setNet("connecting", "offline");
+  setNet("server connecting", "offline");
   let ws;
   try {
     ws = new WebSocket(url);
@@ -247,9 +260,10 @@ function connectSocket(info) {
   state.ws = ws;
 
   ws.addEventListener("open", () => {
+    if (state.ws !== ws) return;
     state.wsReady = true;
     state.reconnectDelay = 1000;
-    setNet("connected", "online");
+    setNet("server connected", "online");
     send({ type: "ping", ts: Date.now() });
     clearInterval(state.pingTimer);
     state.pingTimer = setInterval(() => send({ type: "ping", ts: Date.now() }), 5000);
@@ -257,6 +271,7 @@ function connectSocket(info) {
   });
 
   ws.addEventListener("message", (event) => {
+    if (state.ws !== ws) return;
     if (typeof event.data !== "string") return;
     let message;
     try {
@@ -268,10 +283,11 @@ function connectSocket(info) {
   });
 
   ws.addEventListener("close", (event) => {
+    if (state.ws !== ws) return;
     state.wsReady = false;
     state.ws = null;
     clearInterval(state.pingTimer);
-    setNet("disconnected", "offline");
+    setNet("server disconnected", "offline");
     renderControls();
     if (state.closedByUs) return;
     if (event.code === 4401 || event.code === 4404) {
@@ -414,7 +430,8 @@ function handleServerMessage(message) {
       break;
 
     case "pilot_joined":
-      toast(`${message.pilot.user} joined the session.`);
+      if (message.pilot && state.sessionState && message.pilot.id === state.sessionState.you) break;
+      toast(`${message.pilot?.user || "Pilot"} joined the session.`);
       break;
 
     case "pilot_left":
