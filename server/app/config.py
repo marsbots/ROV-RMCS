@@ -68,7 +68,7 @@ class Settings:
     command_ttl_ms: int = field(default_factory=lambda: _env_int("COMMAND_TTL_MS", 500))
     neutral_hz: float = field(default_factory=lambda: _env_float("NEUTRAL_HZ", 10.0))
     estop_repeat_s: float = field(default_factory=lambda: _env_float("ESTOP_REPEAT_S", 1.0))
-    max_command_hz: float = field(default_factory=lambda: _env_float("MAX_COMMAND_HZ", 50.0))
+    max_command_hz: float = field(default_factory=lambda: _env_float("MAX_COMMAND_HZ", 100.0))
 
     # Public URLs advertised to pilots / agents.
     public_ws_base: str = field(default_factory=lambda: _env("PUBLIC_WS_BASE", ""))
