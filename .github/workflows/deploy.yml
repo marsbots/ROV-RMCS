@@ -1,0 +1,26 @@
+name: Deploy RMCS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: rmcs-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, macOS, ARM64, rmcs]
+    steps:
+      - name: Deploy to local runtime
+        run: |
+          set -euo pipefail
+          cd "$HOME/apps/rmcs"
+          git fetch origin main
+          git reset --hard origin/main
+          "$HOME/.venvs/rmcs/bin/python" -m pip install -r server/requirements.txt --quiet
+          launchctl kickstart -k "gui/$(id -u)/ai.openclaw.rmcs-server"
+          sleep 2
+          curl -fsS --max-time 10 http://127.0.0.1:8080/healthz >/dev/null
+          echo "deploy ok"
