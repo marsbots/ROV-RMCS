@@ -51,6 +51,8 @@ class Settings:
     jwt_secret: str = field(default_factory=lambda: _required_env("JWT_SECRET"))
     jwt_ttl_s: int = field(default_factory=lambda: _env_int("JWT_TTL_S", 3600))
     session_ttl_s: int = field(default_factory=lambda: _env_int("SESSION_TTL_S", 7200))
+    # How often the expiry sweeper looks for sessions past their TTL.
+    session_sweep_s: float = field(default_factory=lambda: _env_float("SESSION_SWEEP_S", 5.0))
 
     demo_user: str = field(default_factory=lambda: _env("DEMO_USER"))
     demo_password: str = field(default_factory=lambda: _env("DEMO_PASSWORD"))

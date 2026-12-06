@@ -48,6 +48,7 @@ def settings(tmp_path: Path) -> Settings:
         jwt_secret="test-secret-that-is-long-enough-for-hs256",
         jwt_ttl_s=600,
         session_ttl_s=600,
+        session_sweep_s=0.2,
         vehicles_file=str(vehicles_file),
         audit_file=str(tmp_path / "audit.jsonl"),
         demo_user="demo",

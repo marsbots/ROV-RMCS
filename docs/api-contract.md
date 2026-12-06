@@ -149,6 +149,23 @@ Session JWT payload:
 }
 ```
 
+### Session lifetime
+
+- A session lives `SESSION_TTL_S` (default 7200 s) after creation.
+- Expiry is enforced by a sweeper running every `SESSION_SWEEP_S`
+  (default 5 s). For each expired session it broadcasts
+  `{"type":"error","code":"session_expired",...}`, sends a neutral burst when a
+  lease was held, closes the pilot sockets (code 4001) and writes a
+  `session_expired` audit record.
+- `POST /api/sessions` for a vehicle whose session has already expired replaces
+  it; the previous session's pilot sockets are closed (code 4001) too, so
+  clients re-open a session instead of lingering on a dead one (a lingering
+  socket would still be evaluated against the retired session's lease while
+  receiving no further broadcasts).
+- Pilot sockets are always disconnected whenever a session leaves the server —
+  expiry, replacement or `DELETE` — so `state`, `telemetry` and the pilot list
+  can never be served from a session the client can no longer join.
+
 ### GET /api/sessions/{session_id}
 
 Headers: `Authorization: Bearer <user-token>`.

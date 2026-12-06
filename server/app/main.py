@@ -168,7 +168,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         config = app.state.registry.get_config(body.vehicle_id)
         if config is None:
             raise HTTPException(status_code=404, detail="vehicle not found")
-        session, created = app.state.sessions.get_or_create(body.vehicle_id, claims["sub"])
+        previous = app.state.sessions.peek(body.vehicle_id)
+        session, created = await app.state.sessions.get_or_create(body.vehicle_id, claims["sub"])
+        if previous is not None and previous is not session:
+            # The expired session was replaced before the sweeper got to it, so
+            # record its expiry here (the sweeper only audits what it sweeps).
+            await app.state.audit.log(
+                "session_expired",
+                session_id=previous.id,
+                vehicle_id=previous.vehicle_id,
+                reason="replaced",
+            )
         token = create_token(
             cfg,
             subject=claims["sub"],
@@ -235,8 +245,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         if session.lease_holder:
             await app.state.hub.neutral_burst(session.vehicle_id, seconds=0.5)
-        await _close_pilot_sockets(session, code=4001, reason="session closed")
-        app.state.sessions.close(session.id)
+        await app.state.sessions.close(session.id, code=4001, reason="session closed")
         await app.state.audit.log(
             "session_close", session_id=session.id, vehicle_id=session.vehicle_id, user=claims["sub"]
         )
@@ -609,14 +618,6 @@ async def _handle_pilot_json(app: FastAPI, session: Session, pilot: PilotConn, p
         await _send_error(pilot, "server_error", "command failed")
 
 
-async def _close_pilot_sockets(session: Session, *, code: int, reason: str) -> None:
-    for pilot in list(session.pilots.values()):
-        try:
-            await pilot.ws.close(code=code, reason=reason)
-        except Exception:
-            log.debug("could not close pilot socket %s", pilot.id, exc_info=True)
-
-
 async def _broadcast_vehicle_state(
     app: FastAPI, session: Session, vehicle_id: str, online: bool
 ) -> None:
@@ -650,25 +651,38 @@ async def _vehicle_ping_loop(app: FastAPI, conn: VehicleConnection) -> None:
 async def _expiry_loop(app: FastAPI) -> None:
     try:
         while True:
-            await asyncio.sleep(5.0)
+            await asyncio.sleep(app.state.settings.session_sweep_s)
             for session in app.state.sessions.active():
                 if session.expires_at > time.time():
                     continue
-                try:
-                    await app.state.sessions.broadcast_json(
-                        session,
-                        {"type": "error", "code": "session_expired", "message": "session expired"},
-                    )
-                    if session.lease_holder:
-                        await app.state.hub.neutral_burst(session.vehicle_id, seconds=0.5)
-                    await _close_pilot_sockets(session, code=4001, reason="session expired")
-                finally:
-                    app.state.sessions.close(session.id)
-                    await app.state.audit.log(
-                        "session_expired", session_id=session.id, vehicle_id=session.vehicle_id
-                    )
+                await _sweep_session(app, session)
     except asyncio.CancelledError:
         raise
+
+
+async def _sweep_session(app: FastAPI, session: Session) -> None:
+    """Tear down one expired session without ever raising.
+
+    The sweeper is the only thing that cleans up expired sessions; if one
+    session's teardown failed and propagated, every other session would stop
+    being swept as well, so failures are contained and logged per session.
+    """
+    try:
+        await app.state.sessions.broadcast_json(
+            session,
+            {"type": "error", "code": "session_expired", "message": "session expired"},
+        )
+        if session.lease_holder:
+            await app.state.hub.neutral_burst(session.vehicle_id, seconds=0.5)
+    except Exception:
+        log.exception("failed to notify session %s about its expiry", session.id)
+    try:
+        await app.state.sessions.close(session.id, code=4001, reason="session expired")
+        await app.state.audit.log(
+            "session_expired", session_id=session.id, vehicle_id=session.vehicle_id
+        )
+    except Exception:
+        log.exception("failed to tear down expired session %s", session.id)
 
 
 # ---------------------------------------------------------------------------

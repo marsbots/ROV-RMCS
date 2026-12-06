@@ -168,6 +168,13 @@ async function loadVehicles({ silent = false } = {}) {
     state.vehicles = data.vehicles || [];
     renderVehicles();
   } catch (err) {
+    // A dead token must surface: swallowing it here (the 5s poll is silent)
+    // left the console rendering the last successful snapshot forever.
+    if (err instanceof ApiError && err.status === 401 && state.token) {
+      toast("Sign-in expired. Please sign in again.", "error");
+      logout();
+      return;
+    }
     if (!silent) throw err;
   }
 }
@@ -445,7 +452,14 @@ function handleServerMessage(message) {
 
     case "error":
       toast(message.message || message.code || "Server error", "error");
-      if (message.code === "session_expired" || message.code === "session_closed") {
+      if (message.code === "session_expired") {
+        // The server TTL ended the session: re-open one automatically so the
+        // console does not dead-end (and never reconnects) behind it.
+        closeSocket();
+        state.leased = false;
+        refreshSession();
+      } else if (message.code === "session_closed") {
+        // An operator ended this session deliberately — wait for the user.
         closeSocket();
         state.sessionId = null;
         state.session = null;
