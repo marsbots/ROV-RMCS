@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <title>ROVOps — Remote Pilot</title>
-    <link rel="stylesheet" href="/static/styles.css?v=3" />
+    <link rel="stylesheet" href="/static/styles.css?v=4" />
   </head>
   <body>
     <section id="login-view" class="login-view">
@@ -51,6 +51,11 @@
           <div id="vehicle-list" class="vehicle-list"></div>
           <div class="divider"></div>
           <div id="session-info" class="session-info muted">Select a vehicle to open a session.</div>
+          <div id="session-countdown" class="session-countdown" hidden></div>
+          <div id="session-warn" class="session-warn" hidden>
+            <span id="session-warn-text"></span>
+            <button id="session-extend" class="small" type="button">Extend</button>
+          </div>
           <div class="divider"></div>
           <h3>Pilots</h3>
           <ul id="pilot-list" class="pilot-list"></ul>
@@ -169,6 +174,6 @@
     </div>
 
     <div id="toasts" class="toasts" aria-live="polite"></div>
-    <script src="/static/app.js?v=3"></script>
+    <script src="/static/app.js?v=4"></script>
   </body>
 </html>

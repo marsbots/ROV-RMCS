@@ -39,6 +39,10 @@ const state = {
   mjpegUrl: null,
   whepRetry: null,
   loginError: "",
+  clockOffset: 0,
+  expiryTimer: null,
+  expiryWarned: false,
+  lastExpiresAt: null,
 };
 
 function defaultBase() {
@@ -147,6 +151,7 @@ function logout() {
   closeSocket();
   stopPad(true);
   stopWhep();
+  stopExpiryTicker();
   clearInterval(state.vehiclePoll);
   state.vehiclePoll = null;
   state.token = null;
@@ -376,6 +381,10 @@ function createSessionForVehicle(vehicleId) {
 function handleServerMessage(message) {
   switch (message.type) {
     case "session_state":
+      if (typeof message.server_time === "number") {
+        // Countdowns run on the client clock, so keep the skew to the server.
+        state.clockOffset = message.server_time - Date.now() / 1000;
+      }
       state.sessionState = message.session;
       state.vehicleOnline = Boolean(message.vehicle?.online);
       if (message.vehicle?.telemetry) state.telemetry = message.vehicle.telemetry;
@@ -461,6 +470,7 @@ function handleServerMessage(message) {
       } else if (message.code === "session_closed") {
         // An operator ended this session deliberately — wait for the user.
         closeSocket();
+        stopExpiryTicker();
         state.sessionId = null;
         state.session = null;
         state.leased = false;
@@ -485,6 +495,7 @@ function syncSession(session) {
   renderPilots(session);
   updateEstopUi();
   renderControls();
+  startExpiryTicker();
   updateSessionInfo();
 }
 
@@ -525,6 +536,99 @@ function updateSessionInfo(override) {
     · expires ${escapeHtml(expires)}<br>
     <span class="muted">Commands neutral after ${state.commandTtl} ms without input.</span>
   `;
+}
+
+/* ------------------------------------------------------------------ */
+/* session expiry countdown                                            */
+/* ------------------------------------------------------------------ */
+
+const EXPIRY_WARN_S = 600; // surface the "extend?" prompt 10 minutes out
+
+function startExpiryTicker() {
+  if (state.expiryTimer) return;
+  state.expiryTimer = setInterval(renderExpiry, 1000);
+  renderExpiry();
+}
+
+function stopExpiryTicker() {
+  clearInterval(state.expiryTimer);
+  state.expiryTimer = null;
+  state.expiryWarned = false;
+  state.lastExpiresAt = null;
+  $("session-countdown").hidden = true;
+  $("session-warn").hidden = true;
+}
+
+function renderExpiry() {
+  const countdown = $("session-countdown");
+  const warn = $("session-warn");
+  const expiresAt = state.sessionState?.expires_at;
+  if (!state.sessionId || !expiresAt) {
+    countdown.hidden = true;
+    warn.hidden = true;
+    return;
+  }
+  if (expiresAt !== state.lastExpiresAt) {
+    // A new expiry (extend, replacement, re-open) re-arms the warning.
+    state.lastExpiresAt = expiresAt;
+    state.expiryWarned = false;
+  }
+  const remaining = expiresAt - (Date.now() / 1000 + state.clockOffset);
+  const clock = new Date(expiresAt * 1000).toLocaleTimeString();
+  countdown.hidden = false;
+  countdown.textContent = `Expires in ${formatRemaining(remaining)} (${clock})`;
+  countdown.classList.toggle("urgent", remaining <= EXPIRY_WARN_S);
+
+  if (remaining <= 0) {
+    warn.hidden = false;
+    $("session-warn-text").textContent = "Session expired — the server is closing it now.";
+    $("session-extend").hidden = true;
+    return;
+  }
+  if (remaining <= EXPIRY_WARN_S) {
+    warn.hidden = false;
+    $("session-extend").hidden = false;
+    $("session-warn-text").textContent = `Session expires in ${formatRemaining(remaining)}. Extend it to keep this console attached?`;
+    if (!state.expiryWarned) {
+      state.expiryWarned = true;
+      toast(`Session expires in ${formatRemaining(remaining)} — extend it to stay connected.`, "warn");
+    }
+  } else {
+    warn.hidden = true;
+  }
+}
+
+function formatRemaining(seconds) {
+  const total = Math.max(0, Math.round(seconds));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+async function extendSession() {
+  if (!state.sessionId) return;
+  const button = $("session-extend");
+  button.disabled = true;
+  try {
+    const result = await api(`/api/sessions/${state.sessionId}/extend`, { method: "POST" });
+    if (state.sessionState) state.sessionState.expires_at = result.expires_at;
+    state.lastExpiresAt = null; // re-arm the warning for the new deadline
+    renderExpiry();
+    updateSessionInfo();
+    toast(`Session extended — now expires ${new Date(result.expires_at * 1000).toLocaleTimeString()}.`, "ok");
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) {
+      toast("Sign-in expired. Please sign in again.", "error");
+      logout();
+      return;
+    }
+    toast(`Could not extend session: ${err.message}`, "error");
+  } finally {
+    button.disabled = false;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1008,6 +1112,7 @@ function escapeHtml(value) {
 
 $("login-form").addEventListener("submit", login);
 $("logout").addEventListener("click", logout);
+$("session-extend").addEventListener("click", extendSession);
 $("take-control").addEventListener("click", acquireLease);
 $("release-control").addEventListener("click", releaseLease);
 $("estop").addEventListener("click", triggerEstop);

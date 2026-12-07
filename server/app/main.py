@@ -251,6 +251,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return {"ok": True}
 
+    @app.post("/api/sessions/{session_id}/extend")
+    async def extend_session(
+        session_id: str,
+        claims: dict[str, Any] = Depends(current_claims),
+    ) -> dict[str, Any]:
+        """Push a live session's expiry out by ``SESSION_TTL_S``.
+
+        The console shows a countdown and asks before expiry instead of
+        letting the sweeper cut a working pilot off mid-operation; this is
+        the answer to that prompt.  The sweeper stays the safety net: an
+        unattended session still expires.
+        """
+        session = app.state.sessions.get(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail="session not found")
+        is_admin = claims.get("role") == "admin"
+        is_creator = session.created_by == claims["sub"]
+        is_participant = any(p.user == claims["sub"] for p in session.pilots.values())
+        if not (is_admin or is_creator or is_participant):
+            raise HTTPException(
+                status_code=403,
+                detail="only the creator, a participant or an admin may extend the session",
+            )
+        session.expires_at = time.time() + cfg.session_ttl_s
+        await app.state.audit.log(
+            "session_extend",
+            session_id=session.id,
+            vehicle_id=session.vehicle_id,
+            user=claims["sub"],
+            expires_at=session.expires_at,
+        )
+        await app.state.hub.broadcast_state(session, "session_extended")
+        return {"ok": True, "session_id": session.id, "expires_at": session.expires_at}
+
     @app.get("/api/sessions/{session_id}/audit")
     async def session_audit(
         session_id: str,

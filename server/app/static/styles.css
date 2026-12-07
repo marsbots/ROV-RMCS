@@ -332,6 +332,36 @@ select:focus {
   overflow-wrap: anywhere;
 }
 
+.session-countdown {
+  margin-top: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--ok);
+  font-family: ui-monospace, monospace;
+}
+
+.session-countdown.urgent {
+  color: var(--warn);
+}
+
+.session-warn {
+  margin-top: 0.5rem;
+  padding: 0.5rem 0.6rem;
+  border-radius: 7px;
+  background: rgba(255, 176, 32, 0.08);
+  border: 1px solid var(--warn);
+  color: var(--warn);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.session-warn[hidden] {
+  display: none;
+}
+
 .pilot-list {
   list-style: none;
   margin: 0;

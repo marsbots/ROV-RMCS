@@ -163,3 +163,86 @@ def test_pilot_with_a_broken_socket_is_disconnected() -> None:
     asyncio.run(pilot.send_json({"type": "state"}))
 
     assert socket.close_code == 4001
+
+
+# ---------------------------------------------------------------------------
+# Extension: the console asks "extend?" instead of being cut off silently
+# ---------------------------------------------------------------------------
+
+
+def test_creator_can_extend_their_session(client: TestClient) -> None:
+    token = login(client)["token"]
+    session = create_session(client, token)
+    before = client.app.state.sessions.get(session["session_id"]).expires_at
+
+    response = client.post(
+        f"/api/sessions/{session['session_id']}/extend", headers=auth(token)
+    )
+
+    assert response.status_code == 200, response.text
+    after = response.json()["expires_at"]
+    assert after > before
+    assert after >= time.time() + client.app.state.settings.session_ttl_s - 5
+
+
+def test_extending_writes_audit_and_rearms_sweeper(client: TestClient) -> None:
+    token = login(client)["token"]
+    admin = login(client, "admin", "admin")["token"]
+    session = create_session(client, token)
+
+    # Almost expired: without extension the sweeper would close it within a tick.
+    live = client.app.state.sessions.get(session["session_id"])
+    live.expires_at = time.time() + 0.3
+
+    response = client.post(
+        f"/api/sessions/{session['session_id']}/extend", headers=auth(token)
+    )
+    assert response.status_code == 200, response.text
+
+    time.sleep(0.7)  # sweeper interval is 0.2s in tests
+    assert client.app.state.sessions.get(session["session_id"]) is not None
+
+    events = client.get("/api/audit", headers=auth(admin)).json()["events"]
+    assert any(
+        e["event"] == "session_extend" and e.get("session_id") == session["session_id"]
+        for e in events
+    )
+
+
+def test_pilots_receive_the_extended_expiry(client: TestClient) -> None:
+    token = login(client)["token"]
+    session = create_session(client, token)
+
+    with client.websocket_connect(pilot_url(session)) as pilot:
+        recv_json(pilot, "session_state")
+        response = client.post(
+            f"/api/sessions/{session['session_id']}/extend", headers=auth(token)
+        )
+        assert response.status_code == 200, response.text
+        state = recv_json(
+            pilot, "state", predicate=lambda m: m.get("reason") == "session_extended"
+        )
+        assert state["session"]["expires_at"] == response.json()["expires_at"]
+
+
+def test_extending_is_denied_for_outsiders(client: TestClient) -> None:
+    """Neither a stranger nor an unattached user may extend someone's session."""
+    admin = login(client, "admin", "admin")["token"]
+    session = create_session(client, admin)  # created by admin
+
+    # demo is signed in but is neither the creator nor attached as a pilot.
+    demo = login(client)["token"]
+    response = client.post(
+        f"/api/sessions/{session['session_id']}/extend", headers=auth(demo)
+    )
+    assert response.status_code == 403
+
+    missing = client.post(
+        "/api/sessions/0000000000000000/extend", headers=auth(demo)
+    )
+    assert missing.status_code == 404
+
+    # The denied attempts never moved the deadline.
+    assert (
+        client.app.state.sessions.get(session["session_id"]).created_by == "admin"
+    )

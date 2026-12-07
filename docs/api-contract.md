@@ -151,7 +151,12 @@ Session JWT payload:
 
 ### Session lifetime
 
-- A session lives `SESSION_TTL_S` (default 7200 s) after creation.
+- A session lives `SESSION_TTL_S` (default 7200 s) after creation, and can be
+  pushed out again with `POST /api/sessions/{session_id}/extend` (see below).
+- The pilot console renders a live countdown from `expires_at` and, 10 minutes
+  before expiry, shows an inline "extend?" prompt with a button instead of
+  letting the session die silently. Expiry still happens if nobody extends —
+  the sweeper remains the safety net for unattended sessions.
 - Expiry is enforced by a sweeper running every `SESSION_SWEEP_S`
   (default 5 s). For each expired session it broadcasts
   `{"type":"error","code":"session_expired",...}`, sends a neutral burst when a
@@ -196,6 +201,23 @@ Headers: `Authorization: Bearer <user-token>`.
   sends a neutral burst, closes pilot sockets (code 4001), and closes the session.
 
 Response 200: `{"ok": true}`.
+
+### POST /api/sessions/{session_id}/extend
+
+Headers: `Authorization: Bearer <user-token>`.
+
+Pushes the session's expiry out by a fresh `SESSION_TTL_S` from now. This is
+the answer to the console's pre-expiry "extend?" prompt, so an operator is
+never cut off mid-run by the sweeper without warning.
+
+- Allowed for the session creator, a currently attached pilot, or an admin.
+- Broadcasts `{"type":"state","reason":"session_extended","session":{...}}` to
+  every pilot so all open consoles update their countdown.
+- Writes a `session_extend` audit record.
+
+Response 200: `{"ok": true, "session_id": "<id>", "expires_at": <unix float>}`.
+
+Errors: `404` unknown/expired session, `403` not creator/pilot/admin.
 
 ### GET /api/sessions/{session_id}/audit
 
