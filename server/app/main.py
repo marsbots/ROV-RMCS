@@ -21,7 +21,9 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, status
+import hmac
+
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -37,6 +39,7 @@ from .auth import (
     decode_token,
 )
 from .config import Settings
+from .extensions import ARTIFACT_SUFFIXES, ExtensionStore, new_command_id
 from .hub import CommandRejected, Hub
 from .models import (
     CreateSessionRequest,
@@ -87,6 +90,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.sessions = SessionManager(cfg)
     app.state.audit = AuditLog(cfg.audit_file)
     app.state.hub = Hub(cfg, app.state.registry, app.state.sessions, app.state.audit)
+    app.state.extensions = ExtensionStore(Path(cfg.extension_dir))
 
     app.add_middleware(
         CORSMiddleware,
@@ -302,6 +306,179 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if claims.get("role") != "admin":
             raise HTTPException(status_code=403, detail="admin role required")
         return {"events": app.state.audit.recent(max(1, min(limit, 500)))}
+
+    # -- BlueOS extension relay (api-contract section 13) ----------------
+    # RMCS only relays/translates; the Pi onboard host (planned port 8096)
+    # owns extension state and processing. See docs/api-contract.md.
+
+    def _require_extension_install_token(request: Request) -> None:
+        expected = cfg.extension_install_token
+        if not expected:
+            raise HTTPException(status_code=503, detail="EXTENSION_INSTALL_TOKEN is not configured")
+        presented = request.headers.get("x-extension-install-token", "")
+        if not hmac.compare_digest(presented, expected):
+            raise HTTPException(status_code=401, detail="invalid extension install token")
+
+    @app.post("/api/vehicles/{vehicle_id}/extensions/commands")
+    async def extension_command(
+        vehicle_id: str,
+        body: dict[str, Any],
+        claims: dict[str, Any] = Depends(current_claims),
+    ) -> dict[str, Any]:
+        if app.state.registry.get_config(vehicle_id) is None:
+            raise HTTPException(status_code=404, detail="vehicle not found")
+        action = str(body.get("action") or "")
+        if not action:
+            raise HTTPException(status_code=422, detail="action is required")
+        if not app.state.registry.is_online(vehicle_id):
+            raise HTTPException(status_code=503, detail="vehicle offline")
+        store: ExtensionStore = app.state.extensions
+        command_id = new_command_id()
+        fut = store.register_command(command_id)
+        sent = await app.state.hub.send_json_to_vehicle(
+            vehicle_id,
+            {
+                "type": "extension_command",
+                "command_id": command_id,
+                "action": action,
+                "payload": body.get("payload") or {},
+                "by": claims["sub"],
+                "ts": time.time(),
+            },
+        )
+        await app.state.audit.log(
+            "extension_command",
+            vehicle_id=vehicle_id,
+            user=claims["sub"],
+            command_id=command_id,
+            action=action,
+        )
+        if not sent:
+            store.drop_command(command_id)
+            raise HTTPException(status_code=503, detail="vehicle offline")
+        try:
+            result = await asyncio.wait_for(fut, timeout=cfg.extension_command_timeout_s)
+        except asyncio.TimeoutError:
+            store.drop_command(command_id)
+            await app.state.audit.log(
+                "extension_command_timeout",
+                vehicle_id=vehicle_id,
+                user=claims["sub"],
+                command_id=command_id,
+                action=action,
+            )
+            raise HTTPException(status_code=504, detail="vehicle did not answer extension command") from None
+        return {"command_id": command_id, "action": action, "result": result}
+
+    @app.post("/api/vehicles/{vehicle_id}/extensions/artifacts")
+    async def upload_extension_artifact(
+        vehicle_id: str,
+        request: Request,
+        file: UploadFile = File(...),
+        claims: dict[str, Any] = Depends(current_claims),
+    ) -> dict[str, Any]:
+        if claims.get("role") != "admin":
+            raise HTTPException(status_code=403, detail="admin role required")
+        if app.state.registry.get_config(vehicle_id) is None:
+            raise HTTPException(status_code=404, detail="vehicle not found")
+        filename = Path(file.filename or "").name
+        if not filename.endswith(ARTIFACT_SUFFIXES):
+            raise HTTPException(status_code=422, detail="artifact must be .tar.gz or .tgz")
+        data = await file.read(cfg.extension_artifact_max_bytes + 1)
+        if len(data) > cfg.extension_artifact_max_bytes:
+            raise HTTPException(status_code=413, detail="artifact exceeds EXTENSION_ARTIFACT_MAX_BYTES")
+        meta = app.state.extensions.save_artifact(vehicle_id, filename, data)
+        await app.state.audit.log(
+            "extension_artifact_upload",
+            vehicle_id=vehicle_id,
+            user=claims["sub"],
+            artifact_id=meta["artifact_id"],
+            filename=filename,
+            sha256=meta["sha256"],
+            size_bytes=meta["size_bytes"],
+        )
+        return meta
+
+    @app.get("/api/vehicles/{vehicle_id}/extensions/artifacts")
+    async def list_extension_artifacts(
+        vehicle_id: str,
+        _: dict[str, Any] = Depends(current_claims),
+    ) -> dict[str, Any]:
+        if app.state.registry.get_config(vehicle_id) is None:
+            raise HTTPException(status_code=404, detail="vehicle not found")
+        return {"artifacts": app.state.extensions.list_artifacts(vehicle_id)}
+
+    @app.get("/api/vehicles/{vehicle_id}/extensions/artifacts/{artifact_id}/download")
+    async def download_extension_artifact(
+        vehicle_id: str,
+        artifact_id: str,
+        request: Request,
+    ) -> FileResponse:
+        # Agent-facing: device is authenticated by the install token; the
+        # user JWT flow is for operators, not for a headless agent already
+        # holding the device/install secrets. Query-style auth is avoided.
+        _require_extension_install_token(request)
+        path = app.state.extensions.artifact_path(vehicle_id, artifact_id)
+        if path is None:
+            raise HTTPException(status_code=404, detail="artifact not found")
+        return FileResponse(path, media_type="application/gzip", filename=path.name)
+
+    @app.delete("/api/vehicles/{vehicle_id}/extensions/artifacts/{artifact_id}")
+    async def delete_extension_artifact(
+        vehicle_id: str,
+        artifact_id: str,
+        claims: dict[str, Any] = Depends(current_claims),
+    ) -> dict[str, Any]:
+        if claims.get("role") != "admin":
+            raise HTTPException(status_code=403, detail="admin role required")
+        if not app.state.extensions.delete_artifact(vehicle_id, artifact_id):
+            raise HTTPException(status_code=404, detail="artifact not found")
+        await app.state.audit.log(
+            "extension_artifact_delete",
+            vehicle_id=vehicle_id,
+            user=claims["sub"],
+            artifact_id=artifact_id,
+        )
+        return {"ok": True}
+
+    @app.post("/api/vehicles/{vehicle_id}/extensions/advertisement")
+    async def post_extension_advertisement(
+        vehicle_id: str,
+        body: dict[str, Any],
+        request: Request,
+    ) -> dict[str, Any]:
+        # Agent-facing REST alternative to the vehicle-WebSocket push; the
+        # device is identified by the install token + provisioned vehicle id.
+        _require_extension_install_token(request)
+        if app.state.registry.get_config(vehicle_id) is None:
+            raise HTTPException(status_code=404, detail="vehicle not found")
+        entry = app.state.extensions.record_advertisement(vehicle_id, body.get("extensions"))
+        await app.state.audit.log(
+            "extension_advertisement", vehicle_id=vehicle_id, count=len(entry["extensions"])
+        )
+        session = app.state.sessions.by_vehicle(vehicle_id)
+        if session:
+            await app.state.sessions.broadcast_json(
+                session,
+                {"type": "extension_advertisement", "vehicle_id": vehicle_id, "extensions": entry["extensions"], "ts": entry["ts"]},
+            )
+        return {"ok": True, "ts": entry["ts"]}
+
+    @app.get("/api/vehicles/{vehicle_id}/extensions")
+    async def get_extensions(
+        vehicle_id: str,
+        _: dict[str, Any] = Depends(current_claims),
+    ) -> dict[str, Any]:
+        if app.state.registry.get_config(vehicle_id) is None:
+            raise HTTPException(status_code=404, detail="vehicle not found")
+        advert = app.state.extensions.advertisement(vehicle_id)
+        return {
+            "vehicle_id": vehicle_id,
+            "online": app.state.registry.is_online(vehicle_id),
+            "extensions": advert["extensions"] if advert else None,
+            "advertised_at": advert["ts"] if advert else None,
+            "artifacts": app.state.extensions.list_artifacts(vehicle_id),
+        }
 
     # -- vehicle WebSocket ----------------------------------------------
 
@@ -526,6 +703,36 @@ async def _handle_vehicle_json(app: FastAPI, conn: VehicleConnection, payload: d
             payload.get("level", "info"),
             payload.get("message", ""),
         )
+        return
+
+    if kind == "extension_advertisement":
+        # Face 3 of section 13: the agent reports installed extensions/status.
+        # RMCS stores the latest copy per vehicle and rebroadcasts to pilots
+        # in the active session (if any) so GCS shows the same list.
+        entry = app.state.extensions.record_advertisement(
+            conn.config.id, payload.get("extensions")
+        )
+        await app.state.audit.log(
+            "extension_advertisement", vehicle_id=conn.config.id, count=len(entry["extensions"])
+        )
+        session = app.state.sessions.by_vehicle(conn.config.id)
+        if session:
+            await app.state.sessions.broadcast_json(
+                session,
+                {
+                    "type": "extension_advertisement",
+                    "vehicle_id": conn.config.id,
+                    "extensions": entry["extensions"],
+                    "ts": entry["ts"],
+                },
+            )
+        return
+
+    if kind == "extension_result":
+        # Face 1 reply: completes the pending REST command with this payload.
+        command_id = str(payload.get("command_id") or "")
+        if command_id:
+            app.state.extensions.resolve_command(command_id, payload)
         return
 
     if kind == "estop_ack":

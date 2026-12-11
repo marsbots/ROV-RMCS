@@ -79,6 +79,18 @@ class Settings:
 
     cors_origins: str = field(default_factory=lambda: _env("CORS_ORIGINS", "https://rmcs.marsbot.kr"))
 
+    # BlueOS extension relay (api-contract section 13). The install token is
+    # a shared secret the vehicle agent presents when downloading artifacts
+    # and pushing advertisements over REST; empty disables those endpoints
+    # (the vehicle WebSocket relay itself is authenticated by the device
+    # token as usual). No default secret in code.
+    extension_install_token: str = field(default_factory=lambda: _env("EXTENSION_INSTALL_TOKEN"))
+    extension_dir: str = field(
+        default_factory=lambda: _env("EXTENSION_DIR", str(_project_root() / "data" / "extensions"))
+    )
+    extension_artifact_max_bytes: int = field(default_factory=lambda: _env_int("EXTENSION_ARTIFACT_MAX_BYTES", 256 * 1024 * 1024))
+    extension_command_timeout_s: float = field(default_factory=lambda: _env_float("EXTENSION_COMMAND_TIMEOUT_S", 30.0))
+
     # Server-side MAVLink identity used when encoding pilot commands.
     gcs_sysid: int = field(default_factory=lambda: _env_int("GCS_SYSID", 255))
     gcs_compid: int = field(default_factory=lambda: _env_int("GCS_COMPID", 190))

@@ -527,3 +527,123 @@ Behind a TLS terminator set `PUBLIC_WS_BASE=wss://<host>`.
 - **Verification:** `GET /api/audit` (admin) and
   `GET /api/sessions/{session_id}/audit` expose recent records; long-term review
   must use the archived/shipped copies.
+
+---
+
+## 13. BlueOS extension remote access (extension relay)
+
+Remote extension install/operate, added so the Pi companion's extension menu
+works from a remote operator instead of only in local mode. **RMCS is a relay
+only.** The controlling authority is the Pi onboard host (BlueOS companion
+API; planned `http://192.168.2.2:8096` — *planned, not yet confirmed on the
+vehicle*). In local mode the operator talks to the onboard host directly; in
+remote mode RMCS translates/forwards. The agent-side placement of the relay
+client (BlueOS Extension vs. any other host process) is **deliberately undecided
+in this revision** (`rovops_agent` placement is a separate decision); only the
+RMCS <-> onboard-host boundary below is normative.
+
+### Responsibility boundary (who owns what)
+
+| Concern | Pi onboard host (8096 예정) | Vehicle agent (on Pi, placement TBD) | RMCS server (this repo) |
+|---|---|---|---|
+| Extension install/uninstall/start/stop semantics, registry of installed extensions | **Owner** (BlueOS API) | Translates RMCS `extension_command` -> onboard host API calls; no local policy | Forwards verbatim; records audit only |
+| Artifact bytes, checksum verification before install | Verifies/installs | Downloads via RMCS, checks recorded SHA-256, hands to host | Stores uploads under `EXTENSION_DIR`, records SHA-256/size, serves download |
+| Installed-extension list/status (source of truth) | **Owner** | Pushes advertisement to RMCS | Stores latest per vehicle, serves to GCS, rebroadcasts to session pilots |
+| Rollback trigger | **Owner** (revert to previous version) | Forwards `rollback` action / artifact re-deploy | Forwards command; deletes artifacts only on explicit admin DELETE |
+| Auth to onboard host | Enforced by host (local credentials are the host's concern, out of scope here) | Holds whatever local credential the host requires | Never sees host credentials |
+
+SFTP is not usable from the remote path, so artifact delivery always goes
+through RMCS (face 2) instead of a direct file copy.
+
+### Face 1 — extension command channel (host API translation relay)
+
+`POST /api/vehicles/{vehicle_id}/extensions/commands` (user JWT, any role).
+
+Request (`action` is opaque to RMCS — an onboard-host API verb such as
+`install`, `uninstall`, `start`, `stop`, `restart`, `rollback`, or a
+list/get verb; RMCS does not whitelist verbs, the agent/host do):
+
+```json
+{"action": "start", "payload": {"extension_id": "my-ext"}}
+```
+
+RMCS forwards on `/ws/vehicle` (server -> vehicle):
+
+```json
+{"type": "extension_command", "command_id": "<hex16>", "action": "start", "payload": {"extension_id": "my-ext"}, "by": "<username>", "ts": <unix>}
+```
+
+Vehicle -> server reply (`/ws/vehicle`):
+
+```json
+{"type": "extension_result", "command_id": "<same hex16>", "ok": true, "data": {"...host result..."}, "ts": <unix>}
+```
+
+Response 200: `{"command_id": "...", "action": "...", "result": { ...extension_result payload... }}`.
+
+Errors: `404` unknown vehicle; `422` missing `action`; `503` vehicle offline
+(or send failed); `504` no `extension_result` within
+`EXTENSION_COMMAND_TIMEOUT_S` (default 30 s). Every command is audited
+(`extension_command`, `extension_command_timeout`); replies with an unknown
+`command_id` are dropped silently.
+
+### Face 2 — artifact delivery (upload / download / rollback trigger)
+
+Upload (admin user JWT — the operator-side equivalent of copying a package
+onto the vehicle; replaces SFTP in the remote path):
+
+`POST /api/vehicles/{vehicle_id}/extensions/artifacts` (multipart field `file`).
+Only `.tar.gz`/`.tgz`; size capped by `EXTENSION_ARTIFACT_MAX_BYTES`
+(default 256 MiB, `413` beyond). Response 200 is the stored metadata:
+
+```json
+{"artifact_id": "<hex16>", "vehicle_id": "rov-01", "filename": "my-ext.tar.gz", "sha256": "<hex64>", "size_bytes": 12345, "uploaded_at": <unix>}
+```
+
+List: `GET /api/vehicles/{vehicle_id}/extensions/artifacts` -> `{"artifacts": [ ...metadata... ]}`.
+Delete: `DELETE /api/vehicles/{vehicle_id}/extensions/artifacts/{artifact_id}`
+(admin) -> `{"ok": true}`; `404` unknown.
+
+Download (agent-facing, install-token auth — see Auth below):
+`GET /api/vehicles/{vehicle_id}/extensions/artifacts/{artifact_id}/download`
+returns the bytes (`application/gzip`). The agent MUST verify the SHA-256
+from the metadata matches the downloaded bytes before handing the package to
+the onboard host. Rollback is **not** a separate RMCS endpoint: it is a face-1
+command (`action: "rollback"`, optionally naming a previously uploaded
+`artifact_id` in `payload`), executed by the onboard host.
+
+### Face 3 — extension registration advertisement
+
+Vehicle -> server on `/ws/vehicle` (primary):
+
+```json
+{"type": "extension_advertisement", "extensions": [{"id": "my-ext", "name": "...", "version": "1.2.0", "status": "running"}]}
+```
+
+REST alternative (agent-facing, install-token auth):
+`POST /api/vehicles/{vehicle_id}/extensions/advertisement` with
+`{"extensions": [...]}`. Item schema beyond `id` is owned by the onboard
+ host; RMCS stores items verbatim (non-list payloads are stored as `[]`).
+
+Server -> pilot broadcast (to the active session, if any):
+`{"type": "extension_advertisement", "vehicle_id": "rov-01", "extensions": [...], "ts": <unix>}`.
+
+Read: `GET /api/vehicles/{vehicle_id}/extensions` (user JWT) ->
+`{"vehicle_id": "...", "online": bool, "extensions": [...] | null, "advertised_at": <unix> | null, "artifacts": [ ... ]}`.
+`extensions` is `null` until the vehicle first advertises. The latest
+advertisement wins; RMCS keeps only the newest copy per vehicle (in-memory —
+restart clears advertisements but not stored artifacts/metadata). Both pushes
+audit as `extension_advertisement`.
+
+### Auth for the extension relay
+
+| Caller | Mechanism |
+|---|---|
+| Operator/GCS -> RMCS REST | Existing user JWT (`scope=user`); artifact upload/delete additionally require `admin` |
+| Agent -> RMCS `/ws/vehicle` (faces 1 reply, 3 push) | Existing static device token, as for all vehicle traffic |
+| Agent -> RMCS REST (face 2 download, face 3 REST push) | `X-Extension-Install-Token: <EXTENSION_INSTALL_TOKEN>` header, compared in constant time. No default value; endpoints answer `503` until the env var is set, `401` on mismatch |
+| RMCS -> onboard host | **None.** RMCS never calls the host; the agent does, with host-local credentials that never leave the Pi |
+
+New env vars: `EXTENSION_INSTALL_TOKEN`, `EXTENSION_DIR`
+(default `data/extensions`), `EXTENSION_ARTIFACT_MAX_BYTES` (default
+268435456), `EXTENSION_COMMAND_TIMEOUT_S` (default 30).

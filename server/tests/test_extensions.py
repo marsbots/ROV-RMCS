@@ -1,0 +1,127 @@
+"""BlueOS extension relay tests (api-contract section 13)."""
+
+from __future__ import annotations
+
+import io
+
+from fastapi.testclient import TestClient
+
+DEVICE_TOKEN = "test-device-token-rov-01"
+INSTALL_TOKEN = "test-install-token"
+
+
+def login(client: TestClient, user: str = "demo", pw: str = "demo") -> str:
+    r = client.post("/api/auth/login", json={"username": user, "password": pw})
+    assert r.status_code == 200, r.text
+    return r.json()["token"]
+
+
+def auth(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def test_extension_advertisement_and_read(client: TestClient) -> None:
+    token = login(client)
+    before = client.get("/api/vehicles/rov-01/extensions", headers=auth(token))
+    assert before.status_code == 200
+    assert before.json()["extensions"] is None
+
+    with client.websocket_connect(f"/ws/vehicle?token={DEVICE_TOKEN}") as ws:
+        ws.send_json(
+            {
+                "type": "extension_advertisement",
+                "extensions": [{"id": "my-ext", "version": "1.0.0", "status": "running"}],
+            }
+        )
+    after = client.get("/api/vehicles/rov-01/extensions", headers=auth(token))
+    assert after.status_code == 200
+    body = after.json()
+    assert body["extensions"][0]["id"] == "my-ext"
+    assert body["advertised_at"] is not None
+
+
+def test_extension_command_relay_roundtrip(client: TestClient) -> None:
+    token = login(client)
+    with client.websocket_connect(f"/ws/vehicle?token={DEVICE_TOKEN}") as ws:
+        assert ws.receive_json()["type"] == "welcome"
+        import threading
+
+        def call() -> None:
+            test_resp = client.post(
+                "/api/vehicles/rov-01/extensions/commands",
+                json={"action": "start", "payload": {"extension_id": "my-ext"}},
+                headers=auth(token),
+            )
+            call.response = test_resp  # type: ignore[attr-defined]
+
+        thread = threading.Thread(target=call)
+        thread.start()
+        cmd = ws.receive_json()
+        assert cmd["type"] == "extension_command"
+        assert cmd["action"] == "start"
+        ws.send_json(
+            {"type": "extension_result", "command_id": cmd["command_id"], "ok": True, "data": {"started": True}}
+        )
+        thread.join(timeout=10)
+        resp = call.response  # type: ignore[attr-defined]
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["result"]["ok"] is True
+
+
+def test_extension_command_vehicle_offline(client: TestClient) -> None:
+    token = login(client)
+    r = client.post(
+        "/api/vehicles/rov-01/extensions/commands",
+        json={"action": "start"},
+        headers=auth(token),
+    )
+    assert r.status_code == 503
+
+
+def test_extension_artifact_upload_download_and_auth(client: TestClient) -> None:
+    admin = login(client, "admin", "admin")
+    pilot = login(client)
+
+    # pilot cannot upload (admin only)
+    r = client.post(
+        "/api/vehicles/rov-01/extensions/artifacts",
+        files={"file": ("my-ext.tar.gz", io.BytesIO(b"fake-tar"), "application/gzip")},
+        headers=auth(pilot),
+    )
+    assert r.status_code == 403
+
+    r = client.post(
+        "/api/vehicles/rov-01/extensions/artifacts",
+        files={"file": ("my-ext.tar.gz", io.BytesIO(b"fake-tar-bytes"), "application/gzip")},
+        headers=auth(admin),
+    )
+    assert r.status_code == 200, r.text
+    meta = r.json()
+    assert meta["size_bytes"] == len(b"fake-tar-bytes")
+    assert len(meta["sha256"]) == 64
+
+    listing = client.get("/api/vehicles/rov-01/extensions/artifacts", headers=auth(pilot))
+    assert listing.status_code == 200
+    assert listing.json()["artifacts"][0]["artifact_id"] == meta["artifact_id"]
+
+    # download requires the install token (not configured in fixture -> 503)
+    dl = client.get(
+        f"/api/vehicles/rov-01/extensions/artifacts/{meta['artifact_id']}/download"
+    )
+    assert dl.status_code == 503
+
+    delete = client.delete(
+        f"/api/vehicles/rov-01/extensions/artifacts/{meta['artifact_id']}", headers=auth(admin)
+    )
+    assert delete.status_code == 200
+    assert delete.json()["ok"] is True
+
+
+def test_extension_artifact_rejects_non_tar(client: TestClient) -> None:
+    admin = login(client, "admin", "admin")
+    r = client.post(
+        "/api/vehicles/rov-01/extensions/artifacts",
+        files={"file": ("evil.zip", io.BytesIO(b"x"), "application/zip")},
+        headers=auth(admin),
+    )
+    assert r.status_code == 422
