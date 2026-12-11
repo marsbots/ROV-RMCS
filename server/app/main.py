@@ -464,6 +464,80 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             )
         return {"ok": True, "ts": entry["ts"]}
 
+    # -- Camera resolution relay (api-contract section 13, Face 4) ---------
+    # The Pi camera service on port 8092 owns resolution semantics. RMCS
+    # relays GET/POST onto the vehicle WebSocket as extension_command
+    # (action camera_resolution_get/set) and returns the agent's
+    # extension_result verbatim; RMCS never calls the Pi directly.
+
+    async def _camera_resolution_relay(
+        vehicle_id: str,
+        action: str,
+        payload: dict[str, Any],
+        claims: dict[str, Any],
+    ) -> dict[str, Any]:
+        if app.state.registry.get_config(vehicle_id) is None:
+            raise HTTPException(status_code=404, detail="vehicle not found")
+        if not app.state.registry.is_online(vehicle_id):
+            raise HTTPException(status_code=503, detail="vehicle offline")
+        store: ExtensionStore = app.state.extensions
+        command_id = new_command_id()
+        fut = store.register_command(command_id)
+        sent = await app.state.hub.send_json_to_vehicle(
+            vehicle_id,
+            {
+                "type": "extension_command",
+                "command_id": command_id,
+                "action": action,
+                "payload": payload,
+                "by": claims["sub"],
+                "ts": time.time(),
+            },
+        )
+        await app.state.audit.log(
+            "camera_resolution_relay",
+            vehicle_id=vehicle_id,
+            user=claims["sub"],
+            command_id=command_id,
+            action=action,
+        )
+        if not sent:
+            store.drop_command(command_id)
+            raise HTTPException(status_code=503, detail="vehicle offline")
+        try:
+            result = await asyncio.wait_for(fut, timeout=cfg.extension_command_timeout_s)
+        except asyncio.TimeoutError:
+            store.drop_command(command_id)
+            await app.state.audit.log(
+                "camera_resolution_relay_timeout",
+                vehicle_id=vehicle_id,
+                user=claims["sub"],
+                command_id=command_id,
+                action=action,
+            )
+            raise HTTPException(status_code=504, detail="vehicle did not answer camera resolution relay") from None
+        return {"command_id": command_id, "action": action, "origin": "8092", "result": result}
+
+    @app.get("/api/vehicles/{vehicle_id}/camera/resolution")
+    async def get_camera_resolution(
+        vehicle_id: str,
+        claims: dict[str, Any] = Depends(current_claims),
+    ) -> dict[str, Any]:
+        return await _camera_resolution_relay(vehicle_id, "camera_resolution_get", {}, claims)
+
+    @app.post("/api/vehicles/{vehicle_id}/camera/resolution")
+    async def set_camera_resolution(
+        vehicle_id: str,
+        body: dict[str, Any],
+        claims: dict[str, Any] = Depends(current_claims),
+    ) -> dict[str, Any]:
+        # RMCS forwards the resolution setting verbatim (width/height/
+        # preset/... as the 8092 service defines it); only presence of a
+        # non-empty setting object is enforced here.
+        if not isinstance(body, dict) or not body:
+            raise HTTPException(status_code=422, detail="resolution setting is required")
+        return await _camera_resolution_relay(vehicle_id, "camera_resolution_set", body, claims)
+
     @app.get("/api/vehicles/{vehicle_id}/extensions")
     async def get_extensions(
         vehicle_id: str,

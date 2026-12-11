@@ -125,3 +125,75 @@ def test_extension_artifact_rejects_non_tar(client: TestClient) -> None:
         headers=auth(admin),
     )
     assert r.status_code == 422
+
+
+# -- Camera resolution relay (section 13 Face 4, Pi 8092) --------------------
+
+
+def test_camera_resolution_relay_roundtrip(client: TestClient) -> None:
+    token = login(client)
+    with client.websocket_connect(f"/ws/vehicle?token={DEVICE_TOKEN}") as ws:
+        assert ws.receive_json()["type"] == "welcome"
+        import threading
+
+        def do(method: str, body):
+            if method == "GET":
+                return client.get("/api/vehicles/rov-01/camera/resolution", headers=auth(token))
+            return client.post(
+                "/api/vehicles/rov-01/camera/resolution", json=body, headers=auth(token)
+            )
+
+        # GET relay -> camera_resolution_get, empty payload
+        t = threading.Thread(target=lambda: setattr(do, "get_resp", do("GET", None)))
+        t.start()
+        cmd = ws.receive_json()
+        assert cmd["type"] == "extension_command"
+        assert cmd["action"] == "camera_resolution_get"
+        assert cmd["payload"] == {}
+        ws.send_json(
+            {
+                "type": "extension_result",
+                "command_id": cmd["command_id"],
+                "ok": True,
+                "data": {"width": 1920, "height": 1080},
+            }
+        )
+        t.join(timeout=10)
+        resp = do.get_resp  # type: ignore[attr-defined]
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["action"] == "camera_resolution_get"
+        assert resp.json()["origin"] == "8092"
+        assert resp.json()["result"]["data"] == {"width": 1920, "height": 1080}
+
+        # POST relay -> camera_resolution_set, body forwarded verbatim
+        setting = {"width": 1280, "height": 720}
+        t2 = threading.Thread(
+            target=lambda: setattr(do, "set_resp", do("POST", setting))
+        )
+        t2.start()
+        cmd2 = ws.receive_json()
+        assert cmd2["action"] == "camera_resolution_set"
+        assert cmd2["payload"] == setting
+        ws.send_json(
+            {
+                "type": "extension_result",
+                "command_id": cmd2["command_id"],
+                "ok": True,
+                "data": {"width": 1280, "height": 720},
+            }
+        )
+        t2.join(timeout=10)
+        resp2 = do.set_resp  # type: ignore[attr-defined]
+        assert resp2.status_code == 200, resp2.text
+
+
+def test_camera_resolution_offline_and_empty(client: TestClient) -> None:
+    token = login(client)
+    r = client.get("/api/vehicles/rov-01/camera/resolution", headers=auth(token))
+    assert r.status_code == 503  # vehicle offline
+    r = client.post(
+        "/api/vehicles/rov-01/camera/resolution", json={}, headers=auth(token)
+    )
+    assert r.status_code == 422  # empty setting refused before relay
+    r = client.get("/api/vehicles/no-such/camera/resolution", headers=auth(token))
+    assert r.status_code == 404

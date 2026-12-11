@@ -550,6 +550,7 @@ RMCS <-> onboard-host boundary below is normative.
 | Artifact bytes, checksum verification before install | Verifies/installs | Downloads via RMCS, checks recorded SHA-256, hands to host | Stores uploads under `EXTENSION_DIR`, records SHA-256/size, serves download |
 | Installed-extension list/status (source of truth) | **Owner** | Pushes advertisement to RMCS | Stores latest per vehicle, serves to GCS, rebroadcasts to session pilots |
 | Rollback trigger | **Owner** (revert to previous version) | Forwards `rollback` action / artifact re-deploy | Forwards command; deletes artifacts only on explicit admin DELETE |
+| Camera resolution get/set semantics (`:8092 /system/v1/camera/resolution`) | **Owner** (8092 service) | Translates RMCS `camera_resolution_get/set` -> 8092 REST calls; returns host result verbatim | Forwards verbatim over the face-1 command channel; records audit only |
 | Auth to onboard host | Enforced by host (local credentials are the host's concern, out of scope here) | Holds whatever local credential the host requires | Never sees host credentials |
 
 SFTP is not usable from the remote path, so artifact delivery always goes
@@ -586,6 +587,31 @@ Errors: `404` unknown vehicle; `422` missing `action`; `503` vehicle offline
 `EXTENSION_COMMAND_TIMEOUT_S` (default 30 s). Every command is audited
 (`extension_command`, `extension_command_timeout`); replies with an unknown
 `command_id` are dropped silently.
+
+#### Face 1 note — camera resolution relay (Pi 8092)
+
+The Pi camera-resolution service (`GET/POST /system/v1/camera/resolution` on
+port `8092`) is reached through this same command channel; RMCS never calls
+the Pi directly (same relay-only rule as faces 1-3, and the same reason:
+the Pi sits behind the vehicle link, reachable only via the agent's
+persistent `/ws/vehicle` connection).
+
+- Get: `GET /api/vehicles/{vehicle_id}/camera/resolution` (user JWT) -> RMCS
+  sends `extension_command` with `action: "camera_resolution_get"`,
+  `payload: {}`. The agent calls `GET :8092/system/v1/camera/resolution` and
+  replies with `extension_result` (`data` = the 8092 response body verbatim).
+- Set: `POST /api/vehicles/{vehicle_id}/camera/resolution` (user JWT) with
+  the resolution setting object as the request body (schema owned by the
+  8092 service, e.g. `{"width": 1920, "height": 1080}`; forwarded verbatim,
+  a non-empty object is required). Same channel with
+  `action: "camera_resolution_set"`, `payload` = that body. The agent calls
+  `POST :8092/system/v1/camera/resolution` with the same body.
+- Response 200:
+  `{"command_id": "...", "action": "camera_resolution_get|set", "origin": "8092", "result": { ...extension_result payload... }}`.
+- Errors mirror face 1: `404` unknown vehicle; `503` vehicle offline;
+  `504` no reply within `EXTENSION_COMMAND_TIMEOUT_S` (default 30 s);
+  `422` (set only) empty/missing setting object. Audited as
+  `camera_resolution_relay` / `camera_resolution_relay_timeout`.
 
 ### Face 2 — artifact delivery (upload / download / rollback trigger)
 
