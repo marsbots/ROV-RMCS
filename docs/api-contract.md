@@ -613,6 +613,23 @@ persistent `/ws/vehicle` connection).
   `422` (set only) empty/missing setting object. Audited as
   `camera_resolution_relay` / `camera_resolution_relay_timeout`.
 
+
+#### Crash reports (GCS bug-report intake — Section 13 pattern)
+
+Agent-facing (GCS desktop app) intake following the Face 3 REST-alternative
+auth pattern: install-token header `x-extension-install-token`, vehicle id in
+path. Payload is an **allowlist** — only `app{name,version,role}`,
+`device{os,os_release,python,arch}`, `error{type,message,stack}`, `schema`,
+`report_id`, `ts`, `source`. Secret-looking keys are rejected (422); unknown
+keys are dropped; local paths/usernames are redacted server-side too.
+No personal data or tokens are stored.
+
+- `POST /api/vehicles/{vehicle_id}/crash-reports` (install token) -> `200 {"ok":true,"report_id":...,"vehicle_id":...,"type":...}`; `404` unknown vehicle; `413` > `CRASH_REPORT_MAX_BYTES` (default 256 KiB); `422` forbidden field; `503` token not configured. Audited as `crash_report`.
+- `GET /api/vehicles/{vehicle_id}/crash-reports` (user JWT) -> `{"reports":[...]}` newest first.
+- Client (marsub-gcs `crash_report.py`): global `sys.excepthook` +
+  `threading.excepthook`, write-ahead on-disk queue under `data/crash-reports/`
+  (max 50), background retry with exponential backoff (5s..300s), no token in payload.
+
 ### Face 2 — artifact delivery (upload / download / rollback trigger)
 
 Upload (admin user JWT — the operator-side equivalent of copying a package

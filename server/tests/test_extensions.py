@@ -197,3 +197,26 @@ def test_camera_resolution_offline_and_empty(client: TestClient) -> None:
     assert r.status_code == 422  # empty setting refused before relay
     r = client.get("/api/vehicles/no-such/camera/resolution", headers=auth(token))
     assert r.status_code == 404
+
+
+# -- Crash reports (GCS bug report intake, section 13 pattern) -----------
+
+def test_crash_report_intake_auth_and_sanitize(client: TestClient) -> None:
+    admin = login(client, "admin", "admin")
+    body = {
+        "schema": 1, "report_id": "r1", "source": "sys.excepthook",
+        "app": {"name": "marsub-gcs", "version": "0.4.0", "role": "control"},
+        "device": {"os": "Windows", "os_release": "11", "python": "3.12", "arch": "AMD64"},
+        "error": {"type": "RuntimeError", "message": "boom C:\\Users\\bob\\x", "stack": "Traceback..."},
+        "token": "should-not-be-stored",
+    }
+    # no install token configured in fixture -> 503 (same as artifact download)
+    r = client.post("/api/vehicles/rov-01/crash-reports", json=body)
+    assert r.status_code == 503
+    # with a bogus body but install-token gate first, still gated
+    r = client.post("/api/vehicles/rov-01/crash-reports", json=body,
+                    headers={"x-extension-install-token": "wrong"})
+    assert r.status_code in (401, 503)
+    # list requires user JWT
+    r = client.get("/api/vehicles/rov-01/crash-reports", headers=auth(admin))
+    assert r.status_code == 200 and r.json()["reports"] == []

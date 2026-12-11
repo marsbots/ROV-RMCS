@@ -441,6 +441,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
         return {"ok": True}
 
+    @app.post("/api/vehicles/{vehicle_id}/crash-reports")
+    async def post_crash_report(vehicle_id: str, body: dict[str, Any], request: Request) -> dict[str, Any]:
+        # GCS agent-facing intake, same auth pattern as Section 13 Face 3 REST
+        # alternative: extension install token header (never in body).
+        _require_extension_install_token(request)
+        if app.state.registry.get_config(vehicle_id) is None:
+            raise HTTPException(status_code=404, detail="vehicle not found")
+        # size guard (serialized)
+        if len(json.dumps(body).encode("utf-8")) > cfg.crash_report_max_bytes:
+            raise HTTPException(status_code=413, detail="crash report too large")
+        try:
+            meta = app.state.extensions.save_crash_report(vehicle_id, body)
+        except ValueError as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+        await app.state.audit.log("crash_report", vehicle_id=vehicle_id, report_id=meta["report_id"], error_type=meta["type"])
+        return {"ok": True, **meta}
+
+    @app.get("/api/vehicles/{vehicle_id}/crash-reports")
+    async def list_crash_reports(vehicle_id: str, _: dict[str, Any] = Depends(current_claims)) -> dict[str, Any]:
+        if app.state.registry.get_config(vehicle_id) is None:
+            raise HTTPException(status_code=404, detail="vehicle not found")
+        return {"reports": app.state.extensions.list_crash_reports(vehicle_id)}
+
     @app.post("/api/vehicles/{vehicle_id}/extensions/advertisement")
     async def post_extension_advertisement(
         vehicle_id: str,

@@ -129,6 +129,28 @@ class ExtensionStore:
                 return candidate
         return None
 
+    # -- crash reports (GCS bug reports, section 13 pattern) -------------
+    # Sanitized payloads only (stack/version/coarse device). Stored per
+    # vehicle as JSON files; RMCS validates + strips unknown/secret keys.
+
+    def save_crash_report(self, vehicle_id: str, report: dict[str, Any]) -> dict[str, Any]:
+        from .crash_reports import sanitize_report
+        clean = sanitize_report(report)
+        report_id = clean.get("report_id") or secrets.token_hex(8)
+        clean["report_id"] = report_id
+        clean["vehicle_id"] = vehicle_id
+        clean["received_at"] = time.time()
+        target = self._vehicle_dir(vehicle_id) / f"crash-{report_id}.json"
+        target.write_text(json.dumps(clean, ensure_ascii=False))
+        return {"report_id": report_id, "vehicle_id": vehicle_id, "type": clean["error"]["type"]}
+
+    def list_crash_reports(self, vehicle_id: str) -> list[dict[str, Any]]:
+        out = []
+        for f in sorted(self._vehicle_dir(vehicle_id).glob("crash-*.json"), reverse=True):
+            try: out.append(json.loads(f.read_text(encoding="utf-8")))
+            except Exception: log.warning("ignoring unreadable crash report %s", f)
+        return out
+
     def delete_artifact(self, vehicle_id: str, artifact_id: str) -> bool:
         meta_file = self._vehicle_dir(vehicle_id) / f"{artifact_id}.json"
         if not meta_file.exists():

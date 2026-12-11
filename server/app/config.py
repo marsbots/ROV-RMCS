@@ -85,6 +85,8 @@ class Settings:
     # (the vehicle WebSocket relay itself is authenticated by the device
     # token as usual). No default secret in code.
     extension_install_token: str = field(default_factory=lambda: _env("EXTENSION_INSTALL_TOKEN"))
+    crash_report_dir: str = field(default_factory=lambda: _env("CRASH_REPORT_DIR", str(_project_root() / "data" / "crash-reports")))
+    crash_report_max_bytes: int = field(default_factory=lambda: _env_int("CRASH_REPORT_MAX_BYTES", 256 * 1024))
     extension_dir: str = field(
         default_factory=lambda: _env("EXTENSION_DIR", str(_project_root() / "data" / "extensions"))
     )
